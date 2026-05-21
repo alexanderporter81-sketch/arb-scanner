@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Arb Scanner</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.5/babel.min.js"></script>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: #080a0d; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="text/babel" data-presets="react">
+
+// ─── Config ──────────────────────────────────────────────────────────────────
+// Set this to your Railway URL after deploying, e.g.:
+// const PROXY = "https://arb-scanner-production.up.railway.app";
+const SAVED_PROXY = localStorage.getItem("ARB_PROXY_URL") || "";
+
+// ─── Utilities ───────────────────────────────────────────────────────────────
+
+function americanToDecimal(american) {
+  const n = parseFloat(american);
+  if (n > 0) return n / 100 + 1;
+  return 100 / Math.abs(n) + 1;
+}
+
+function calcArb(legs, totalStake) {
+  const invSum = legs.reduce((acc, l) => acc + 1 / l.decimal, 0);
+  const guaranteedReturn = totalStake / invSum;
+  return {
+    arbPct: (1 - invSum) * 100,
+    profit: guaranteedReturn - totalStake,
+    roi: ((guaranteedReturn - totalStake) / totalStake) * 100,
+    isArb: invSum < 1,
+    stakes: legs.map((l) => ({
+      ...l,
+      stake: totalStake / l.decimal / invSum,
+      payout: guaranteedReturn,
+    })),
+  };
+}
+
+// ─── Mock Data ───────────────────────────────────────────────────────────────
+
+const MOCK = [
+  {
+    id: "m1", sport: "NBA",
+    event: "New York Knicks vs Boston Celtics",
+    commenceTime: new Date(Date.now() + 7200000).toISOString(),
+    legs: [
+      { book: "DraftKings", outcome: "Knicks ML", decimal: americanToDecimal(145), american: "+145", type: "sportsbook" },
+      { book: "Kalshi", outcome: "Celtics WIN", decimal: 1/0.52, kalshiPrice: 0.52, type: "kalshi" },
+    ],
+  },
+  {
+    id: "m2", sport: "MLB",
+    event: "LA Dodgers vs SF Giants",
+    commenceTime: new Date(Date.now() + 18000000).toISOString(),
+    legs: [
+      { book: "FanDuel", outcome: "Dodgers ML", decimal: americanToDecimal(-118), american: "-118", type: "sportsbook" },
+      { book: "Kalshi", outcome: "Giants WIN", decimal: 1/0.48, kalshiPrice: 0.48, type: "kalshi" },
+    ],
+  },
+  {
+    id: "m3", sport: "NFL",
+    event: "KC Chiefs vs Baltimore Ravens",
+    commenceTime: new Date(Date.now() + 100800000).toISOString(),
+    legs: [
+      { book: "BetMGM", outcome: "Chiefs ML", decimal: americanToDecimal(-130), american: "-130", type: "sportsbook" },
+      { book: "Kalshi", outcome: "Ravens WIN", decimal: 1/0.445, kalshiPrice: 0.445, type: "kalshi" },
+    ],
+  },
+];
+
+// ─── Market Matching ──────────────────────────────────────────────────────────
+
+function normalizeTeam(name = "") {
+  return name.toLowerCase()
+    .replace(/^(the |los |san |new |las |golden |green |oklahoma |kansas |tampa |washington )/, "")
+    .split(" ")[0];
+}
+
+function matchMarkets(oddsGames, kalshiMarkets) {
+  const opps = [];
+  for (const game of oddsGames) {
+    for (const bm of (game.bookmakers || [])) {
+      const h2h = bm.markets?.find(m => m.key === "h2h");
+      if (!h2h) continue;
+      for (const outcome of h2h.outcomes) {
+        const opposite = outcome.name === game.home_team ? game.away_team : game.home_team;
+        const oppNorm = normalizeTeam(opposite);
+        const sbDecimal = americanToDecimal(outcome.price);
+        for (const km of kalshiMarkets) {
+          if (!km.title?.toLowerCase().includes(oppNorm)) continue;
+          if (!km.yes_ask || km.yes_ask >= 1 || km.yes_ask <= 0) continue;
+          const legs = [
+            { book: bm.title, outcome: `${outcome.name} ML`, decimal: sbDecimal, american: outcome.price > 0 ? `+${outcome.price}` : `${outcome.price}`, type: "sportsbook" },
+            { book: "Kalshi", outcome: `${opposite} YES`, decimal: 1/km.yes_ask, kalshiPrice: km.yes_ask, type: "kalshi" },
+          ];
+          const { isArb, arbPct } = calcArb(legs, 100);
+          if (isArb && arbPct > 0.2) {
+            opps.push({ id: `${game.id}-${bm.key}-${km.ticker}`, event: `${game.away_team} vs ${game.home_team}`, sport: game.sport_key?.replace(/_/g," ").toUpperCase(), commenceTime: game.commence_time, legs });
+          }
+        }
+      }
+    }
+  }
+  const seen = new Set();
+  return opps.filter(o => !seen.has(o.id) && seen.add(o.id));
+}
+
+// ─── ArbCard ──────────────────────────────────────────────────────────────────
+
+function ArbCard({ opp, stake }) {
+  const r = calcArb(opp.legs, stake);
+  const diff = new Date(opp.commenceTime) - Date.now();
+  const timeStr = diff < 0 ? "LIVE" : diff > 86400000 ? `${Math.floor(diff/86400000)}d ${Math.floor((diff%86400000)/3600000)}h` : `${Math.floor(diff/3600000)}h ${Math.floor((diff%3600000)/60000)}m`;
+
+  return (
+    <div style={{ background:"rgba(0,255,136,0.03)", border:"1px solid rgba(0,255,136,0.2)", borderLeft:"3px solid #00ff88", borderRadius:2, padding:"16px 20px", marginBottom:12 }}>
+      <div style={{ display:"flex", justifyContent:"space-between", alignItems:"flex-start", marginBottom:14 }}>
+        <div>
+          <div style={{ fontSize:13, color:"#00ff88", fontWeight:700, marginBottom:3 }}>{opp.event}</div>
+          <div style={{ display:"flex", gap:8 }}>
+            <span style={{ fontSize:10, color:"#888", background:"rgba(255,255,255,0.05)", padding:"2px 7px", borderRadius:2 }}>{opp.sport}</span>
+            <span style={{ fontSize:10, color:"#666" }}>⏱ {timeStr}</span>
+          </div>
+        </div>
+        <div style={{ textAlign:"right" }}>
+          <div style={{ fontSize:22, color:"#00ff88", fontWeight:700 }}>+${r.profit.toFixed(2)}</div>
+          <div style={{ fontSize:10, color:"#00cc66" }}>{r.roi.toFixed(2)}% ROI · {r.arbPct.toFixed(2)}% edge</div>
+        </div>
+      </div>
+
+      <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:8, marginBottom:10 }}>
+        {r.stakes.map((leg, i) => (
+          <div key={i} style={{ background:"rgba(0,0,0,0.4)", border:"1px solid rgba(255,255,255,0.06)", borderRadius:2, padding:"10px 14px" }}>
+            <div style={{ display:"flex", justifyContent:"space-between", marginBottom:6 }}>
+              <span style={{ fontSize:11, color: leg.type==="kalshi" ? "#a78bfa" : "#60a5fa", fontWeight:600 }}>{leg.book}</span>
+              <span style={{ fontSize:10, color:"#444" }}>{leg.type==="kalshi" ? "kalshi" : "sportsbook"}</span>
+            </div>
+            <div style={{ fontSize:12, color:"#e0e0e0", marginBottom:8 }}>{leg.outcome}</div>
+            <div style={{ display:"flex", justifyContent:"space-between", alignItems:"flex-end" }}>
+              <div>
+                <div style={{ fontSize:9, color:"#444" }}>ODDS</div>
+                <div style={{ fontSize:14, color:"#fff", fontWeight:700 }}>{leg.type==="kalshi" ? `${(leg.kalshiPrice*100).toFixed(0)}¢` : leg.american}</div>
+                <div style={{ fontSize:9, color:"#444" }}>{(100/leg.decimal).toFixed(1)}% impl.</div>
+              </div>
+              <div style={{ textAlign:"right" }}>
+                <div style={{ fontSize:9, color:"#444" }}>WAGER</div>
+                <div style={{ fontSize:16, color:"#facc15", fontWeight:700 }}>${leg.stake.toFixed(2)}</div>
+                <div style={{ fontSize:9, color:"#444" }}>→ ${leg.payout.toFixed(2)}</div>
+              </div>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <div style={{ display:"flex", gap:20, paddingTop:10, borderTop:"1px solid rgba(255,255,255,0.05)", fontSize:11, color:"#444" }}>
+        <span>STAKED: <span style={{color:"#888"}}>${stake.toFixed(2)}</span></span>
+        <span>RETURN: <span style={{color:"#888"}}>${r.stakes[0].payout.toFixed(2)}</span></span>
+      </div>
+    </div>
+  );
+}
+
+// ─── App ──────────────────────────────────────────────────────────────────────
+
+function App() {
+  const [proxyUrl, setProxyUrl] = React.useState(SAVED_PROXY);
+  const [proxyInput, setProxyInput] = React.useState(SAVED_PROXY);
+  const [stake, setStake] = React.useState(500);
+  const [sport, setSport] = React.useState("basketball_nba");
+  const [minEdge, setMinEdge] = React.useState(0);
+  const [opps, setOpps] = React.useState(MOCK);
+  const [loading, setLoading] = React.useState(false);
+  const [error, setError] = React.useState("");
+  const [lastScan, setLastScan] = React.useState(new Date());
+  const [proxyOk, setProxyOk] = React.useState(false);
+  const [demoMode, setDemoMode] = React.useState(true);
+  const [showConfig, setShowConfig] = React.useState(!SAVED_PROXY);
+
+  const SPORTS = [
+    { value:"basketball_nba", label:"NBA" },
+    { value:"baseball_mlb", label:"MLB" },
+    { value:"americanfootball_nfl", label:"NFL" },
+    { value:"icehockey_nhl", label:"NHL" },
+  ];
+
+  async function checkProxy(url) {
+    try {
+      const res = await fetch(`${url}/health`);
+      const data = await res.json();
+      setProxyOk(data.status === "ok");
+      return data.status === "ok";
+    } catch {
+      setProxyOk(false);
+      return false;
+    }
+  }
+
+  async function saveProxy() {
+    const url = proxyInput.replace(/\/$/, "");
+    localStorage.setItem("ARB_PROXY_URL", url);
+    setProxyUrl(url);
+    const ok = await checkProxy(url);
+    if (ok) { setDemoMode(false); setShowConfig(false); }
+    else setError("Could not reach proxy at that URL. Double-check the Railway URL.");
+  }
+
+  async function scan() {
+    if (demoMode) {
+      setLoading(true);
+      setTimeout(() => { setOpps(MOCK); setLastScan(new Date()); setLoading(false); }, 500);
+      return;
+    }
+    setLoading(true);
+    setError("");
+    try {
+      const [oddsRes, kalshiRes] = await Promise.all([
+        fetch(`${proxyUrl}/odds/sports/${sport}/odds/?regions=us&markets=h2h&oddsFormat=american&bookmakers=draftkings,fanduel,betmgm,caesars`),
+        fetch(`${proxyUrl}/kalshi/markets?limit=200&status=open`),
+      ]);
+      const oddsData = await oddsRes.json();
+      const kalshiData = await kalshiRes.json();
+      const matched = matchMarkets(oddsData, kalshiData.markets || []);
+      setOpps(matched);
+      setLastScan(new Date());
+      if (!matched.length) setError("No arb found right now — check back closer to game time.");
+    } catch (e) {
+      setError(`Scan error: ${e.message}`);
+    }
+    setLoading(false);
+  }
+
+  const filtered = opps
+    .filter(o => calcArb(o.legs, stake).arbPct >= minEdge)
+    .sort((a,b) => calcArb(b.legs,stake).arbPct - calcArb(a.legs,stake).arbPct);
+
+  const totalProfit = filtered.reduce((s,o) => s + calcArb(o.legs,stake).profit, 0);
+
+  return (
+    <div style={{ minHeight:"100vh", background:"#080a0d", color:"#c9d1d9", fontFamily:"'IBM Plex Mono', monospace" }}>
+
+      {/* Top bar */}
+      <div style={{ background:"#0d1117", borderBottom:"1px solid rgba(0,255,136,0.15)", padding:"0 20px", display:"flex", alignItems:"center", justifyContent:"space-between", height:52 }}>
+        <div style={{ display:"flex", alignItems:"center", gap:12 }}>
+          <div style={{ width:8, height:8, borderRadius:"50%", background: loading?"#facc15":error?"#ef4444":"#00ff88", boxShadow:`0 0 8px ${loading?"#facc15":error?"#ef4444":"#00ff88"}` }} />
+          <span style={{ fontSize:13, fontWeight:700, color:"#00ff88", letterSpacing:"0.12em" }}>ARB//SCANNER</span>
+        </div>
+        <div style={{ display:"flex", alignItems:"center", gap:12 }}>
+          <span style={{ fontSize:10, color: proxyOk?"#00ff88":"#ef4444" }}>
+            ● PROXY {proxyOk?"CONNECTED":"OFFLINE"}
+          </span>
+          <span style={{ fontSize:10, color:"#333" }}>{lastScan.toLocaleTimeString()}</span>
+          <button onClick={() => setShowConfig(!showConfig)} style={{ background:"rgba(255,255,255,0.04)", border:"1px solid rgba(255,255,255,0.08)", borderRadius:2, color:"#888", padding:"4px 12px", fontSize:10, fontFamily:"inherit", cursor:"pointer" }}>
+            ⚙ CONFIG
+          </button>
+          <div style={{ display:"flex", background:"rgba(255,255,255,0.04)", borderRadius:2, overflow:"hidden", border:"1px solid rgba(255,255,255,0.08)" }}>
+            {["DEMO","LIVE"].map(m => (
+              <button key={m} onClick={() => { setDemoMode(m==="DEMO"); setError(""); }} style={{ padding:"5px 14px", fontSize:10, border:"none", cursor:"pointer", background:(m==="DEMO")==demoMode?"rgba(0,255,136,0.15)":"transparent", color:(m==="DEMO")==demoMode?"#00ff88":"#444", fontFamily:"inherit", letterSpacing:"0.1em" }}>{m}</button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      <div style={{ maxWidth:960, margin:"0 auto", padding:"20px" }}>
+
+        {/* Config panel */}
+        {showConfig && (
+          <div style={{ background:"#0d1117", border:"1px solid rgba(167,139,250,0.2)", borderRadius:2, padding:"16px 20px", marginBottom:16 }}>
+            <div style={{ fontSize:10, color:"#a78bfa", letterSpacing:"0.1em", marginBottom:8 }}>RAILWAY PROXY URL</div>
+            <div style={{ display:"flex", gap:8 }}>
+              <input
+                value={proxyInput}
+                onChange={e => setProxyInput(e.target.value)}
+                placeholder="https://arb-scanner-production.up.railway.app"
+                style={{ flex:1, background:"#080a0d", border:"1px solid rgba(167,139,250,0.2)", borderRadius:2, padding:"7px 12px", color:"#c9d1d9", fontSize:12, fontFamily:"inherit" }}
+              />
+              <button onClick={saveProxy} style={{ background:"rgba(167,139,250,0.15)", border:"1px solid rgba(167,139,250,0.3)", borderRadius:2, color:"#a78bfa", padding:"7px 20px", fontSize:11, fontFamily:"inherit", cursor:"pointer", fontWeight:700 }}>
+                SAVE & TEST
+              </button>
+            </div>
+            <div style={{ fontSize:10, color:"#444", marginTop:8 }}>Paste the URL Railway gives you after deploying. Saved in your browser.</div>
+          </div>
+        )}
+
+        {/* Controls */}
+        <div style={{ background:"#0d1117", border:"1px solid rgba(255,255,255,0.07)", borderRadius:2, padding:"14px 20px", marginBottom:16, display:"grid", gridTemplateColumns:"1fr 1fr 1fr 1fr auto", gap:12, alignItems:"end" }}>
+          {[
+            { label:"STAKE ($)", value:stake, onChange:v=>setStake(parseFloat(v)||0), color:"#facc15" },
+            { label:"MIN EDGE (%)", value:minEdge, onChange:v=>setMinEdge(parseFloat(v)||0), color:"#c9d1d9" },
+          ].map(({label,value,onChange,color}) => (
+            <div key={label}>
+              <div style={{ fontSize:9, color:"#444", letterSpacing:"0.12em", marginBottom:5 }}>{label}</div>
+              <input type="number" value={value} onChange={e=>onChange(e.target.value)} style={{ width:"100%", background:"#080a0d", border:"1px solid rgba(255,255,255,0.08)", borderRadius:2, padding:"7px 10px", color, fontSize:14, fontFamily:"inherit", fontWeight:700 }} />
+            </div>
+          ))}
+          <div>
+            <div style={{ fontSize:9, color:"#444", letterSpacing:"0.12em", marginBottom:5 }}>SPORT</div>
+            <select value={sport} onChange={e=>setSport(e.target.value)} style={{ width:"100%", background:"#080a0d", border:"1px solid rgba(255,255,255,0.08)", borderRadius:2, padding:"7px 10px", color:"#c9d1d9", fontSize:12, fontFamily:"inherit" }}>
+              {SPORTS.map(s => <option key={s.value} value={s.value}>{s.label}</option>)}
+            </select>
+          </div>
+          <div>
+            <div style={{ fontSize:9, color:"#444", letterSpacing:"0.12em", marginBottom:5 }}>FOUND</div>
+            <div style={{ fontSize:18, color: filtered.length?"#00ff88":"#333", fontWeight:700, padding:"7px 0" }}>{filtered.length}</div>
+          </div>
+          <button onClick={scan} disabled={loading} style={{ background: loading?"rgba(0,255,136,0.03)":"rgba(0,255,136,0.1)", border:"1px solid rgba(0,255,136,0.3)", borderRadius:2, color:"#00ff88", padding:"8px 20px", fontSize:11, fontFamily:"inherit", fontWeight:700, cursor: loading?"not-allowed":"pointer", letterSpacing:"0.1em", alignSelf:"end" }}>
+            {loading ? "SCANNING..." : "⟳ SCAN"}
+          </button>
+        </div>
+
+        {/* Error */}
+        {error && <div style={{ background:"rgba(239,68,68,0.06)", border:"1px solid rgba(239,68,68,0.2)", borderRadius:2, padding:"10px 16px", marginBottom:16, fontSize:11, color:"#ef4444" }}>⚠ {error}</div>}
+
+        {/* Stats */}
+        {filtered.length > 0 && (
+          <div style={{ display:"grid", gridTemplateColumns:"repeat(4,1fr)", gap:8, marginBottom:16 }}>
+            {[
+              { label:"OPPORTUNITIES", value:filtered.length, color:"#00ff88" },
+              { label:"TOTAL PROFIT", value:`$${totalProfit.toFixed(2)}`, color:"#00ff88" },
+              { label:"BEST EDGE", value:`${Math.max(...filtered.map(o=>calcArb(o.legs,stake).arbPct)).toFixed(2)}%`, color:"#facc15" },
+              { label:"AVG ROI", value:`${(filtered.reduce((a,o)=>a+calcArb(o.legs,stake).roi,0)/filtered.length).toFixed(2)}%`, color:"#60a5fa" },
+            ].map(({label,value,color}) => (
+              <div key={label} style={{ background:"#0d1117", border:"1px solid rgba(255,255,255,0.06)", borderRadius:2, padding:"12px 16px" }}>
+                <div style={{ fontSize:9, color:"#333", letterSpacing:"0.1em", marginBottom:4 }}>{label}</div>
+                <div style={{ fontSize:18, color, fontWeight:700 }}>{value}</div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Cards */}
+        {loading ? (
+          <div style={{ textAlign:"center", padding:60, color:"#333", fontSize:12 }}>
+            <div style={{ fontSize:28, marginBottom:12, display:"inline-block", animation:"spin 1s linear infinite" }}>⟳</div>
+            <div>SCANNING MARKETS...</div>
+          </div>
+        ) : filtered.length === 0 && !error ? (
+          <div style={{ textAlign:"center", padding:60, color:"#2a2a2a", fontSize:12, border:"1px dashed rgba(255,255,255,0.04)", borderRadius:2 }}>
+            <div style={{ fontSize:36, marginBottom:12 }}>◎</div>
+            <div>No opportunities above {minEdge}% edge.</div>
+          </div>
+        ) : filtered.map(o => <ArbCard key={o.id} opp={o} stake={stake} />)}
+
+        <div style={{ marginTop:32, paddingTop:16, borderTop:"1px solid rgba(255,255,255,0.04)", fontSize:9, color:"#222", display:"flex", justifyContent:"space-between" }}>
+          <span>THE ODDS API · KALSHI · RAILWAY PROXY</span>
+          <span>EQUAL-RETURN WAGER SIZING</span>
+        </div>
+      </div>
+
+      <style>{`@keyframes spin{to{transform:rotate(360deg)}} select option{background:#0d1117} input:focus,select:focus{outline:1px solid rgba(0,255,136,0.3)}`}</style>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+  </script>
+</body>
+</html>
